@@ -29,6 +29,7 @@ import org.apache.synapse.Mediator;
 import org.apache.synapse.MessageContext;
 import org.apache.synapse.SynapseException;
 import org.apache.synapse.SynapseLog;
+import org.apache.synapse.commons.CorrelationConstants;
 import org.apache.synapse.commons.json.JsonUtil;
 import org.apache.synapse.config.SynapseConfiguration;
 import org.apache.synapse.continuation.ContinuationStackManager;
@@ -40,6 +41,7 @@ import org.apache.synapse.mediators.AbstractMediator;
 import org.apache.synapse.mediators.base.SequenceMediator;
 import org.apache.synapse.transport.nhttp.NhttpConstants;
 import org.apache.synapse.transport.passthru.PassThroughConstants;
+import org.apache.synapse.transport.passthru.config.PassThroughConfiguration;
 import org.apache.synapse.util.FixedByteArrayOutputStream;
 import org.apache.synapse.util.MessageHelper;
 import org.wso2.carbon.context.PrivilegedCarbonContext;
@@ -375,6 +377,7 @@ public class CacheMediator extends AbstractMediator implements ManagedLifecycle,
         }
         if ((headerProperties = cachedResponse.getHeaderProperties()) != null) {
 
+            headerProperties = getCacheHitHeaders(headerProperties, msgCtx);
             msgCtx.setProperty(org.apache.axis2.context.MessageContext.TRANSPORT_HEADERS,
                     headerProperties);
             msgCtx.setProperty(Constants.Configuration.MESSAGE_TYPE,
@@ -413,6 +416,31 @@ public class CacheMediator extends AbstractMediator implements ManagedLifecycle,
             Axis2Sender.sendBack(synCtx);
 
         }
+    }
+
+    /**
+     * Returns the transport headers for the response of a cache hit. All hits on a cache entry share its header map,
+     * so each hit gets its own copy and a change made while serving one hit does not leak into the cache entry or
+     * other hits. If the cached response carries the correlation header, its value is replaced with the correlation
+     * ID of the current request, so the hit does not return the ID of the request that filled the cache.
+     *
+     * @param cachedHeaders headers of the cached response.
+     * @param msgCtx        Axis2 message context of the current request.
+     * @return the transport headers to use for this cache hit.
+     */
+    static Map<String, Object> getCacheHitHeaders(Map<String, Object> cachedHeaders,
+                                                  org.apache.axis2.context.MessageContext msgCtx) {
+        Map<String, Object> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        // The cached header map is a synchronized map, which must be locked while it is copied.
+        synchronized (cachedHeaders) {
+            headers.putAll(cachedHeaders);
+        }
+        String correlationHeaderName = PassThroughConfiguration.getInstance().getCorrelationHeaderName();
+        Object correlationId = msgCtx.getProperty(CorrelationConstants.CORRELATION_ID);
+        if (correlationId != null && headers.containsKey(correlationHeaderName)) {
+            headers.put(correlationHeaderName, correlationId.toString());
+        }
+        return headers;
     }
 
     /**

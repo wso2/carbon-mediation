@@ -29,10 +29,12 @@ import org.apache.axis2.context.ServiceContext;
 import org.apache.axis2.description.InOutAxisOperation;
 import org.apache.commons.collections.map.MultiValueMap;
 import org.apache.synapse.MessageContext;
+import org.apache.synapse.commons.CorrelationConstants;
 import org.apache.synapse.config.SynapseConfigUtils;
 import org.apache.synapse.config.SynapseConfiguration;
 import org.apache.synapse.core.axis2.Axis2MessageContext;
 import org.apache.synapse.transport.nhttp.NhttpConstants;
+import org.apache.synapse.transport.passthru.config.PassThroughConfiguration;
 import org.custommonkey.xmlunit.XMLTestCase;
 import org.custommonkey.xmlunit.XMLUnit;
 import org.wso2.carbon.mediator.cache.util.HttpCachingFilter;
@@ -41,10 +43,12 @@ import java.text.DateFormat;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Properties;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -74,6 +78,10 @@ public class CacheMediatorTest extends XMLTestCase {
                     "            <implementation maxSize=\"20\"/>\n" +
                     "         </cache>";
     public static final String CACHE_CONTROL_HEADER = "no-cache, no-store, max-age=80";
+    private static final String CORRELATION_HEADER_NAME =
+            PassThroughConfiguration.getInstance().getCorrelationHeaderName();
+    private static final String CACHED_CORRELATION_ID = "cached-correlation-id";
+    private static final String CURRENT_CORRELATION_ID = "current-correlation-id";
     private ConfigurationContext configContext;
     private SynapseConfiguration synapseConfig;
 
@@ -219,6 +227,86 @@ public class CacheMediatorTest extends XMLTestCase {
         headers.put("Date", responseOriginatedTime);
         HttpCachingFilter.setResponseCachedTime(headers, cachedResponse);
         assertEquals(dateFormat.format(cachedResponse.getResponseFetchedTime()), responseOriginatedTime);
+    }
+
+    /**
+     * Test case for getCacheHitHeaders(): a cache hit gets its own copy of the cached headers.
+     */
+    public void testCacheHitHeadersAreCopied() {
+        Map<String, Object> cachedHeaders = createCachedHeaders(true);
+        org.apache.axis2.context.MessageContext msgCtx = new org.apache.axis2.context.MessageContext();
+        msgCtx.setProperty(CorrelationConstants.CORRELATION_ID, CURRENT_CORRELATION_ID);
+
+        Map<String, Object> hitHeaders = CacheMediator.getCacheHitHeaders(cachedHeaders, msgCtx);
+        hitHeaders.put("X-Added-On-Hit", "value");
+
+        assertNotSame("The cache hit uses the cached header map.", cachedHeaders, hitHeaders);
+        assertFalse("A header set on the cache hit leaked into the cache entry.",
+                cachedHeaders.containsKey("X-Added-On-Hit"));
+        assertEquals("Cached header is missing on the cache hit.", "backend-value",
+                hitHeaders.get("x-backend-header"));
+        assertEquals("Content type is missing on the cache hit.", "application/json",
+                hitHeaders.get("content-type"));
+    }
+
+    /**
+     * Test case for getCacheHitHeaders(): the cached correlation ID is replaced with the current request's.
+     */
+    public void testCacheHitHeadersRefreshCorrelationId() {
+        Map<String, Object> cachedHeaders = createCachedHeaders(true);
+        org.apache.axis2.context.MessageContext msgCtx = new org.apache.axis2.context.MessageContext();
+        msgCtx.setProperty(CorrelationConstants.CORRELATION_ID, CURRENT_CORRELATION_ID);
+
+        Map<String, Object> hitHeaders = CacheMediator.getCacheHitHeaders(cachedHeaders, msgCtx);
+
+        assertEquals("The cache hit did not return the current correlation ID.", CURRENT_CORRELATION_ID,
+                hitHeaders.get(CORRELATION_HEADER_NAME));
+        assertEquals("The correlation ID in the cache entry was changed.", CACHED_CORRELATION_ID,
+                cachedHeaders.get(CORRELATION_HEADER_NAME));
+    }
+
+    /**
+     * Test case for getCacheHitHeaders(): the correlation header is not added when the cached response has none.
+     */
+    public void testCacheHitHeadersDoNotAddCorrelationHeader() {
+        Map<String, Object> cachedHeaders = createCachedHeaders(false);
+        org.apache.axis2.context.MessageContext msgCtx = new org.apache.axis2.context.MessageContext();
+        msgCtx.setProperty(CorrelationConstants.CORRELATION_ID, CURRENT_CORRELATION_ID);
+
+        Map<String, Object> hitHeaders = CacheMediator.getCacheHitHeaders(cachedHeaders, msgCtx);
+
+        assertFalse("The correlation header was added to a cached response that did not have it.",
+                hitHeaders.containsKey(CORRELATION_HEADER_NAME));
+    }
+
+    /**
+     * Test case for getCacheHitHeaders(): the cached correlation ID is kept when the request has none.
+     */
+    public void testCacheHitHeadersWithoutCorrelationId() {
+        Map<String, Object> cachedHeaders = createCachedHeaders(true);
+        org.apache.axis2.context.MessageContext msgCtx = new org.apache.axis2.context.MessageContext();
+
+        Map<String, Object> hitHeaders = CacheMediator.getCacheHitHeaders(cachedHeaders, msgCtx);
+
+        assertEquals("The cached correlation ID was not kept.", CACHED_CORRELATION_ID,
+                hitHeaders.get(CORRELATION_HEADER_NAME));
+    }
+
+    /**
+     * Creates cached response headers in the same kind of map that the cache mediator stores.
+     *
+     * @param withCorrelationHeader whether the cached response carries the correlation header.
+     * @return the cached headers.
+     */
+    private Map<String, Object> createCachedHeaders(boolean withCorrelationHeader) {
+        Map<String, Object> cachedHeaders = Collections.synchronizedMap(
+                new TreeMap<String, Object>(String.CASE_INSENSITIVE_ORDER));
+        cachedHeaders.put("Content-Type", "application/json");
+        cachedHeaders.put("X-Backend-Header", "backend-value");
+        if (withCorrelationHeader) {
+            cachedHeaders.put(CORRELATION_HEADER_NAME, CACHED_CORRELATION_ID);
+        }
+        return cachedHeaders;
     }
 
     /**
