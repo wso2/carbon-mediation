@@ -24,6 +24,7 @@ import org.apache.axiom.soap.SOAPEnvelope;
 import org.apache.axis2.AxisFault;
 import org.apache.axis2.Constants;
 import org.apache.axis2.context.ConfigurationContext;
+import org.apache.commons.collections.map.MultiValueMap;
 import org.apache.synapse.ManagedLifecycle;
 import org.apache.synapse.Mediator;
 import org.apache.synapse.MessageContext;
@@ -39,6 +40,7 @@ import org.apache.synapse.core.axis2.Axis2Sender;
 import org.apache.synapse.debug.constructs.EnclosedInlinedSequence;
 import org.apache.synapse.mediators.AbstractMediator;
 import org.apache.synapse.mediators.base.SequenceMediator;
+import org.apache.synapse.rest.RESTConstants;
 import org.apache.synapse.transport.nhttp.NhttpConstants;
 import org.apache.synapse.transport.passthru.PassThroughConstants;
 import org.apache.synapse.transport.passthru.config.PassThroughConfiguration;
@@ -50,6 +52,7 @@ import org.wso2.carbon.mediator.cache.util.HttpCachingFilter;
 
 import java.io.IOException;
 import java.text.ParseException;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Map;
@@ -377,13 +380,20 @@ public class CacheMediator extends AbstractMediator implements ManagedLifecycle,
         }
         if ((headerProperties = cachedResponse.getHeaderProperties()) != null) {
 
-            headerProperties = getCacheHitHeaders(headerProperties, msgCtx);
             msgCtx.setProperty(org.apache.axis2.context.MessageContext.TRANSPORT_HEADERS,
                     headerProperties);
             msgCtx.setProperty(Constants.Configuration.MESSAGE_TYPE,
                     headerProperties.get(Constants.Configuration.MESSAGE_TYPE));
             msgCtx.setProperty(Constants.Configuration.CONTENT_TYPE,
                     headerProperties.get(CONTENT_TYPE));
+        }
+        // The correlation ID is not cached, so set the one of the current request on the response of this hit.
+        if (isCorrelationHeaderSetPerResponse(synCtx)) {
+            Object correlationId = msgCtx.getProperty(CorrelationConstants.CORRELATION_ID);
+            if (correlationId != null) {
+                addExcessTransportHeader(msgCtx, PassThroughConfiguration.getInstance().getCorrelationHeaderName(),
+                        correlationId.toString());
+            }
         }
 
         // take specified action on cache hit
@@ -419,28 +429,39 @@ public class CacheMediator extends AbstractMediator implements ManagedLifecycle,
     }
 
     /**
-     * Returns the transport headers for the response of a cache hit. All hits on a cache entry share its header map,
-     * so each hit gets its own copy and a change made while serving one hit does not leak into the cache entry or
-     * other hits. If the cached response carries the correlation header, its value is replaced with the correlation
-     * ID of the current request, so the hit does not return the ID of the request that filled the cache.
+     * Returns whether the correlation header is set for each response instead of being cached.
+     * The correlation ID is unique to each request, so it must not be returned from the cache. This applies only where
+     * {@link org.apache.synapse.api.API} sets the correlation header on the response: API messages, unless the header
+     * is restricted with the {@link CorrelationConstants#RESTRICT_HEADERS_SYS_PROP} system property. Other responses
+     * are cached and served as before.
      *
-     * @param cachedHeaders headers of the cached response.
-     * @param msgCtx        Axis2 message context of the current request.
-     * @return the transport headers to use for this cache hit.
+     * @param synCtx message context of the request or response.
+     * @return true if the correlation header must not be cached and is set for each response.
      */
-    static Map<String, Object> getCacheHitHeaders(Map<String, Object> cachedHeaders,
-                                                  org.apache.axis2.context.MessageContext msgCtx) {
-        Map<String, Object> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-        // The cached header map is a synchronized map, which must be locked while it is copied.
-        synchronized (cachedHeaders) {
-            headers.putAll(cachedHeaders);
+    static boolean isCorrelationHeaderSetPerResponse(MessageContext synCtx) {
+        if (synCtx.getProperty(RESTConstants.SYNAPSE_REST_API) == null) {
+            return false;
         }
-        String correlationHeaderName = PassThroughConfiguration.getInstance().getCorrelationHeaderName();
-        Object correlationId = msgCtx.getProperty(CorrelationConstants.CORRELATION_ID);
-        if (correlationId != null && headers.containsKey(correlationHeaderName)) {
-            headers.put(correlationHeaderName, correlationId.toString());
+        String restrictedHeaders = System.getProperty(CorrelationConstants.RESTRICT_HEADERS_SYS_PROP);
+        return restrictedHeaders == null || !Arrays.asList(restrictedHeaders.split(","))
+                .contains(PassThroughConstants.CORRELATION_DEFAULT_HEADER);
+    }
+
+    /**
+     * Adds a header to the excess transport headers of the message, which belong to that message only and are sent
+     * with its response in addition to the transport headers.
+     *
+     * @param msgCtx Axis2 message context.
+     * @param name   header name.
+     * @param value  header value.
+     */
+    static void addExcessTransportHeader(org.apache.axis2.context.MessageContext msgCtx, String name, String value) {
+        Object excessHeaders = msgCtx.getProperty(NhttpConstants.EXCESS_TRANSPORT_HEADERS);
+        if (!(excessHeaders instanceof MultiValueMap)) {
+            excessHeaders = new MultiValueMap();
+            msgCtx.setProperty(NhttpConstants.EXCESS_TRANSPORT_HEADERS, excessHeaders);
         }
-        return headers;
+        ((MultiValueMap) excessHeaders).put(name, value);
     }
 
     /**
@@ -586,6 +607,15 @@ public class CacheMediator extends AbstractMediator implements ManagedLifecycle,
                 }
                 headerProperties.put(Constants.Configuration.MESSAGE_TYPE, messageType);
                 headerProperties.put(CachingConstants.CACHE_KEY, response.getRequestHash());
+                // The correlation ID is unique to each request, so it is not cached. Send it with this response as
+                // an excess header instead, and set the current request's correlation ID on each cache hit.
+                if (isCorrelationHeaderSetPerResponse(synCtx)) {
+                    String correlationHeaderName = PassThroughConfiguration.getInstance().getCorrelationHeaderName();
+                    Object correlationId = headerProperties.remove(correlationHeaderName);
+                    if (correlationId != null) {
+                        addExcessTransportHeader(msgCtx, correlationHeaderName, correlationId.toString());
+                    }
+                }
                 response.setHeaderProperties(headerProperties);
                 msgCtx.setProperty(org.apache.axis2.context.MessageContext.TRANSPORT_HEADERS, headerProperties);
 
