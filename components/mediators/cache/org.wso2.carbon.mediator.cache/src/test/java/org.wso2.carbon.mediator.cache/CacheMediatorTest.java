@@ -29,10 +29,13 @@ import org.apache.axis2.context.ServiceContext;
 import org.apache.axis2.description.InOutAxisOperation;
 import org.apache.commons.collections.map.MultiValueMap;
 import org.apache.synapse.MessageContext;
+import org.apache.synapse.commons.CorrelationConstants;
 import org.apache.synapse.config.SynapseConfigUtils;
 import org.apache.synapse.config.SynapseConfiguration;
 import org.apache.synapse.core.axis2.Axis2MessageContext;
+import org.apache.synapse.rest.RESTConstants;
 import org.apache.synapse.transport.nhttp.NhttpConstants;
+import org.apache.synapse.transport.passthru.config.PassThroughConfiguration;
 import org.custommonkey.xmlunit.XMLTestCase;
 import org.custommonkey.xmlunit.XMLUnit;
 import org.wso2.carbon.mediator.cache.util.HttpCachingFilter;
@@ -41,6 +44,7 @@ import java.text.DateFormat;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
@@ -74,6 +78,9 @@ public class CacheMediatorTest extends XMLTestCase {
                     "            <implementation maxSize=\"20\"/>\n" +
                     "         </cache>";
     public static final String CACHE_CONTROL_HEADER = "no-cache, no-store, max-age=80";
+    private static final String CORRELATION_HEADER_NAME =
+            PassThroughConfiguration.getInstance().getCorrelationHeaderName();
+    private static final String CORRELATION_ID = "test-correlation-id";
     private ConfigurationContext configContext;
     private SynapseConfiguration synapseConfig;
 
@@ -219,6 +226,89 @@ public class CacheMediatorTest extends XMLTestCase {
         headers.put("Date", responseOriginatedTime);
         HttpCachingFilter.setResponseCachedTime(headers, cachedResponse);
         assertEquals(dateFormat.format(cachedResponse.getResponseFetchedTime()), responseOriginatedTime);
+    }
+
+    /**
+     * Test case for isCorrelationHeaderSetPerResponse(): the correlation header of an API response is not cached.
+     *
+     * @throws AxisFault when exception happens on message context creation.
+     */
+    public void testCorrelationHeaderSetPerResponseForApi() throws AxisFault {
+        MessageContext synCtx = createMessageContext();
+        synCtx.setProperty(RESTConstants.SYNAPSE_REST_API, "TestAPI");
+
+        assertTrue("The correlation header of an API response is cached.",
+                CacheMediator.isCorrelationHeaderSetPerResponse(synCtx));
+    }
+
+    /**
+     * Test case for isCorrelationHeaderSetPerResponse(): responses outside an API are cached as before.
+     *
+     * @throws AxisFault when exception happens on message context creation.
+     */
+    public void testCorrelationHeaderNotSetPerResponseOutsideApi() throws AxisFault {
+        MessageContext synCtx = createMessageContext();
+
+        assertFalse("The correlation header is set for a response outside an API.",
+                CacheMediator.isCorrelationHeaderSetPerResponse(synCtx));
+    }
+
+    /**
+     * Test case for isCorrelationHeaderSetPerResponse(): the correlation header is not set when it is restricted,
+     * the same way the API leaves it out of the response.
+     *
+     * @throws AxisFault when exception happens on message context creation.
+     */
+    public void testCorrelationHeaderSetPerResponseHonoursRestrictedHeaders() throws AxisFault {
+        MessageContext synCtx = createMessageContext();
+        synCtx.setProperty(RESTConstants.SYNAPSE_REST_API, "TestAPI");
+        String restrictedHeaders = System.getProperty(CorrelationConstants.RESTRICT_HEADERS_SYS_PROP);
+        try {
+            System.setProperty(CorrelationConstants.RESTRICT_HEADERS_SYS_PROP, "X-Other-Header,activityid");
+            assertFalse("The correlation header is set although it is restricted.",
+                    CacheMediator.isCorrelationHeaderSetPerResponse(synCtx));
+
+            System.setProperty(CorrelationConstants.RESTRICT_HEADERS_SYS_PROP, "X-Other-Header");
+            assertTrue("The correlation header is not set although only another header is restricted.",
+                    CacheMediator.isCorrelationHeaderSetPerResponse(synCtx));
+        } finally {
+            if (restrictedHeaders == null) {
+                System.clearProperty(CorrelationConstants.RESTRICT_HEADERS_SYS_PROP);
+            } else {
+                System.setProperty(CorrelationConstants.RESTRICT_HEADERS_SYS_PROP, restrictedHeaders);
+            }
+        }
+    }
+
+    /**
+     * Test case for addExcessTransportHeader(): the header is added when the message has no excess headers.
+     */
+    public void testAddExcessTransportHeader() {
+        org.apache.axis2.context.MessageContext msgCtx = new org.apache.axis2.context.MessageContext();
+
+        CacheMediator.addExcessTransportHeader(msgCtx, CORRELATION_HEADER_NAME, CORRELATION_ID);
+
+        MultiValueMap excessHeaders = (MultiValueMap) msgCtx.getProperty(NhttpConstants.EXCESS_TRANSPORT_HEADERS);
+        assertEquals("The correlation header was not added.", Collections.singletonList(CORRELATION_ID),
+                excessHeaders.getCollection(CORRELATION_HEADER_NAME));
+    }
+
+    /**
+     * Test case for addExcessTransportHeader(): the excess headers already on the message, such as the Age header of
+     * a cache hit, are kept.
+     */
+    public void testAddExcessTransportHeaderKeepsExistingHeaders() {
+        CachableResponse cachedResponse = new CachableResponse();
+        cachedResponse.setResponseFetchedTime(System.currentTimeMillis());
+        org.apache.axis2.context.MessageContext msgCtx = new org.apache.axis2.context.MessageContext();
+        HttpCachingFilter.setAgeHeader(cachedResponse, msgCtx);
+
+        CacheMediator.addExcessTransportHeader(msgCtx, CORRELATION_HEADER_NAME, CORRELATION_ID);
+
+        MultiValueMap excessHeaders = (MultiValueMap) msgCtx.getProperty(NhttpConstants.EXCESS_TRANSPORT_HEADERS);
+        assertNotNull("The Age header was removed.", excessHeaders.getCollection(HttpHeaders.AGE));
+        assertEquals("The correlation header was not added.", Collections.singletonList(CORRELATION_ID),
+                excessHeaders.getCollection(CORRELATION_HEADER_NAME));
     }
 
     /**
